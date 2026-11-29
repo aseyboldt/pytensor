@@ -1134,7 +1134,7 @@ class Body:
                 ptrs, index = at(i)
                 return _pack(self(ptrs, index, _unpack(values, init)))
 
-            final = _unpack(b.fold(n, _pack(init), step), init)
+            final = _unpack(b.fold(n, _pack(init), step, vectorize=True), init)
         for out, p, values in zip(self.outputs, out_ptrs, final, strict=True):
             if values is not None:
                 out.stop(p, values)
@@ -1211,7 +1211,9 @@ def chunked_loop(
             )
             return _pack(first(ptrs, index, _unpack(values, first_init)))
 
-        computed = _unpack(b.fold(m, _pack(first_carried), compute), first_init)
+        computed = _unpack(
+            b.fold(m, _pack(first_carried), compute, vectorize=True), first_init
+        )
         runs = [carried[k] if k in serial else None for k in range(len(outputs))]
 
         def increment(j: ir.Value, *values: ir.Value) -> list[ir.Value]:
