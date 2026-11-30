@@ -44,6 +44,7 @@ from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.extra_ops import broadcast_to, squeeze
 from pytensor.tensor.math import (
+    Sum,
     add,
     and_,
     eq,
@@ -88,7 +89,9 @@ from pytensor.tensor.subtensor import (
     get_canonical_form_slice,
     get_constant_idx,
     get_slice_elements,
+    inc_subtensor,
     indices_from_subtensor,
+    set_subtensor,
     slice_len,
     unflatten_index_variables,
 )
@@ -2246,6 +2249,208 @@ def local_incsubtensor_of_zeros_to_setsubtensor(fgraph, node):
                 destroyhandler_tolerate_aliased=node.op.destroyhandler_tolerate_aliased,
             )(*node.inputs)
         ]
+
+
+def _written_blocks(x, axis):
+    """The blocks of `x` if it is zeros incremented in slices along `axis`, each with
+    a `y` of the slice's shape: [((start, stop), y), ...]. None for anything else."""
+    blocks = []
+    while x.owner is not None and isinstance(x.owner.op, IncSubtensor):
+        node = x.owner
+        base, y, *index_variables = node.inputs
+        static_shape = base.type.shape
+        if node.op.set_instead_of_inc or None in static_shape:
+            return None
+        spans = [(0, length) for length in static_shape]
+        idxs = indices_from_subtensor(index_variables, node.op.idx_list)
+        for a, idx in enumerate(idxs):
+            if not isinstance(idx, slice):
+                return None
+            bounds = []
+            for bound in (idx.start, idx.stop, idx.step):
+                if bound is not None and not isinstance(bound, Constant):
+                    return None
+                bounds.append(None if bound is None else int(bound.data))
+            start, stop, step = slice(*bounds).indices(static_shape[a])
+            if step != 1 or stop <= start:
+                return None
+            spans[a] = (start, stop)
+        if any(
+            span != (0, length)
+            for a, (span, length) in enumerate(zip(spans, static_shape))
+            if a != axis
+        ):
+            return None
+        shape = tuple(stop - start for start, stop in spans)
+        if y.type.shape != shape:
+            return None
+        blocks.append((spans[axis], y))
+        x = base
+    if not blocks or x.owner is None or not isinstance(x.owner.op, Alloc):
+        return None
+    try:
+        if get_underlying_scalar_constant_value(x.owner.inputs[0], elemwise=False) != 0:
+            return None
+    except NotScalarConstantError:
+        return None
+    return blocks
+
+
+def _block_span(index_variables, idx_list, static_shape):
+    """(axis, start, stop) of an index that takes a constant block along one axis and
+    all of the others; None for anything else (also for all of every axis)."""
+    found = None
+    for a, idx in enumerate(indices_from_subtensor(index_variables, idx_list)):
+        if not isinstance(idx, slice) or static_shape[a] is None:
+            return None
+        bounds = []
+        for bound in (idx.start, idx.stop, idx.step):
+            if bound is not None and not isinstance(bound, Constant):
+                return None
+            bounds.append(None if bound is None else int(bound.data))
+        start, stop, step = slice(*bounds).indices(static_shape[a])
+        if step != 1 or stop <= start:
+            return None
+        if (start, stop) != (0, static_shape[a]):
+            if found is not None:
+                return None
+            found = (a, start, stop)
+    return found
+
+
+def _alloc_under_writes(x):
+    """Is `x` an Alloc, or one that slices were written into?"""
+    while x.owner is not None and isinstance(x.owner.op, IncSubtensor):
+        x = x.owner.inputs[0]
+    return x.owner is not None and isinstance(x.owner.op, Alloc)
+
+
+def _along(axis, start, stop):
+    return (slice(None),) * axis + (slice(start, stop),)
+
+
+@node_rewriter([Subtensor])
+def local_subtensor_of_block_write(fgraph, node):
+    """A block read from an Alloc that another block was written into, along the same
+    axis, reads the Alloc and the part of what was written that it overlaps.
+
+    inc_subtensor(zeros(n, m)[:, a:b], g)[:, c:d] -> zeros(n, d - c)        (disjoint)
+                                                -> inc_subtensor(zeros(n, d - c)[:, a-c:b-c], g)
+
+    The gradient of a matrix assembled from column blocks reads its own gradient this
+    way: the whole matrix is then never built.
+    """
+    written = node.inputs[0]
+    if written.owner is None or not isinstance(written.owner.op, IncSubtensor):
+        return None
+    inc = written.owner
+    base, y, *inc_index = inc.inputs
+    shape = base.type.shape
+    read = _block_span(node.inputs[1:], node.op.idx_list, shape)
+    write = _block_span(inc_index, inc.op.idx_list, shape)
+    if read is None or write is None or read[0] != write[0]:
+        return None
+    axis, r0, r1 = read
+    _, w0, w1 = write
+    new_out = node.op(base, *node.inputs[1:])
+    start, stop = max(r0, w0), min(r1, w1)
+    if start < stop:
+        view_shape = (*shape[:axis], w1 - w0, *shape[axis + 1 :])
+        if y.type.shape != view_shape or not _alloc_under_writes(base):
+            return None
+        part = (
+            y if (start, stop) == (w0, w1) else y[_along(axis, start - w0, stop - w0)]
+        )
+        if (start, stop) == (r0, r1):
+            new_out = part if inc.op.set_instead_of_inc else new_out + part
+        else:
+            write_part = set_subtensor if inc.op.set_instead_of_inc else inc_subtensor
+            new_out = write_part(new_out[_along(axis, start - r0, stop - r0)], part)
+    copy_stack_trace(node.outputs[0], new_out)
+    return [new_out]
+
+
+@node_rewriter([Sum])
+def local_sum_of_block_write(fgraph, node):
+    """The sum of an Alloc a block was written into, over axes the block spans in
+    full, is the sums written into each other.
+
+    sum(inc_subtensor(zeros(n, m)[:, a:b], g), axis=0)
+        -> inc_subtensor(zeros(m)[a:b], sum(g, axis=0))
+    """
+    written = node.inputs[0]
+    if written.owner is None or not isinstance(written.owner.op, IncSubtensor):
+        return None
+    inc = written.owner
+    base, y, *inc_index = inc.inputs
+    shape = base.type.shape
+    write = _block_span(inc_index, inc.op.idx_list, shape)
+    axes = node.op.axis
+    if write is None or axes is None or write[0] in axes:
+        return None
+    axis, w0, w1 = write
+    view_shape = (*shape[:axis], w1 - w0, *shape[axis + 1 :])
+    if y.type.shape != view_shape or not _alloc_under_writes(base):
+        return None
+    write_part = set_subtensor if inc.op.set_instead_of_inc else inc_subtensor
+    left = axis - sum(a < axis for a in axes)
+    new_out = write_part(node.op(base)[_along(left, w0, w1)], node.op(y))
+    copy_stack_trace(node.outputs[0], new_out)
+    return [new_out]
+
+
+def _is_zeros(x):
+    if x.owner is None or not isinstance(x.owner.op, Alloc):
+        return False
+    try:
+        fill = get_underlying_scalar_constant_value(x.owner.inputs[0], elemwise=False)
+    except NotScalarConstantError:
+        return False
+    return bool(fill == 0)
+
+
+@node_rewriter([AdvancedIncSubtensor])
+def local_row_scatter_of_block_write(fgraph, node):
+    """Rows of zeros with a few blocks written into them, added to zeros by index
+    arrays on the leading axes, only add those blocks.
+
+    inc_subtensor(zeros(k, m)[idx], inc_subtensor(zeros(n, m)[:, a:b], g))
+        -> inc_subtensor(zeros(k, m)[:, a:b], inc_subtensor(zeros(k, b - a)[idx], g))
+
+    The gradient of a column block of a matrix of group effects read by row.
+    """
+    x, y, *index = node.inputs
+    n = len(index)
+    if (
+        node.op.set_instead_of_inc
+        or any(i.type.ndim != 1 or i.type.dtype == "bool" for i in index)
+        or not all(isinstance(e, int) for e in node.op.idx_list[:n])
+        or any(e != slice(None) for e in node.op.idx_list[n:])
+        or y.type.ndim != x.type.ndim - n + 1
+        or not _is_zeros(x)
+    ):
+        return None
+    for axis in range(1, y.type.ndim):
+        blocks = _written_blocks(y, axis)
+        if blocks is not None and len(blocks) <= 4:
+            break
+    else:
+        return None
+    new_out = x
+    for (start, stop), g in blocks:
+        where = _along(axis + n - 1, start, stop)
+        new_out = inc_subtensor(new_out[where], node.op(x[where], g, *index))
+    copy_stack_trace(node.outputs[0], new_out)
+    return [new_out]
+
+
+for _name, _rewrite in (
+    ("local_subtensor_of_block_write", local_subtensor_of_block_write),
+    ("local_sum_of_block_write", local_sum_of_block_write),
+    ("local_row_scatter_of_block_write", local_row_scatter_of_block_write),
+):
+    for _db in ("canonicalize", "specialize"):
+        compile.optdb[_db].register(_name, _rewrite, "llvm", use_db_name_as_tag=False)
 
 
 @register_canonicalize("local_setsubtensor_of_allocs")
