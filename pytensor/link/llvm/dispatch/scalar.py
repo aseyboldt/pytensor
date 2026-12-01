@@ -21,7 +21,7 @@ from pytensor.link.llvm.codegen.types import (
     value_bits,
     value_type,
 )
-from pytensor.link.llvm.dispatch import gamma
+from pytensor.link.llvm.dispatch import erf, gamma
 from pytensor.link.llvm.types import element_type
 from pytensor.scalar.loop import ScalarLoop
 
@@ -311,7 +311,12 @@ def _rust_op(name):
 
 
 register(psm.Gamma, supports=floats_only)(_rust_op("Gamma"))
-register(psm.Erfcx, supports=floats_only)(_rust_op("Erfcx"))
+
+
+@register(psm.Erfcx, supports=floats_only)
+def _(b, args, out):
+    v, d = args[0]
+    return erf.erfcx(b, cast(b, v, d, out), out)
 
 
 @register(psm.GammaLn, supports=floats_only)

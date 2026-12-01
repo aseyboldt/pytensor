@@ -295,6 +295,7 @@ class Builder:
         init: Sequence[Value],
         body: Callable[..., Value | Sequence[Value] | None],
         until: bool = False,
+        vectorize: bool = False,
     ) -> list[Value]:
         """Loop with carried values: `acc = init; for i in 0..n: acc = body(i, *acc)`;
         returns the final values (a list). `body` returns the new values: a sequence of

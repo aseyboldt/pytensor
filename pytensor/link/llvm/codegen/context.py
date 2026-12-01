@@ -620,25 +620,32 @@ def _stationary(a: Array) -> bool:
 
 def loop_order(shape: Sequence[ir.Value], arrays: Sequence[Array]) -> list[int]:
     """The axis order (outermost first) to loop in: the memory order most arrays share
-    (by their packed axes). On a tie, the one with the longer innermost axis (static
+    (by their packed axes; an array nothing is known about counts as C-contiguous). On
+    a tie, the one over more axes, then the one with the longer innermost axis (static
     lengths; an inner loop that is longer vectorizes better and costs less around
-    it), then the one of the later array, usually an output. Identity when nothing is
-    known."""
+    it), then the one of the later array, usually an output."""
     static = [n.const_int for n in shape]
     votes: dict[
         tuple[int, ...], tuple[int, int]
     ] = {}  # packed block (innermost first) -> (count, last position)
     for pos, a in enumerate(arrays):
         block = tuple(a.layout.packed_block(static))
+        if not block and not a.layout.fully_packed(static):
+            # nothing known, e.g. an input of the function: most likely C-contiguous
+            block = tuple(
+                ax
+                for ax in reversed(range(len(shape)))
+                if static[ax] != 1 and a.strides[ax].const_int != 0
+            )
         if block:
             count, _ = votes.get(block, (0, -1))
             votes[block] = (count + len(block), pos)
     if not votes:
         return list(range(len(shape)))
 
-    def rank(block: tuple[int, ...]) -> tuple[int, int, int]:
+    def rank(block: tuple[int, ...]) -> tuple[int, int, int, int]:
         count, pos = votes[block]
-        return count, static[block[0]] or 0, pos
+        return count, len(block), static[block[0]] or 0, pos
 
     block = max(votes, key=rank)
     rest = [ax for ax in range(len(shape)) if ax not in block]

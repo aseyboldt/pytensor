@@ -3609,3 +3609,111 @@ def test_local_convert_negative_indices():
     # TODO: If Subtensor decides to raise on make_node, this test can be removed
     rewritten_out = rewrite_graph(x[:, :, -2])
     assert equal_computations([rewritten_out], [x[:, :, -2]])
+
+
+def test_local_subtensor_and_sum_of_block_write():
+    from pytensor.tensor.rewriting.subtensor import (
+        local_subtensor_of_block_write,
+        local_sum_of_block_write,
+    )
+
+    rng = np.random.default_rng(0)
+    g, y = pt.tensor("g", shape=(6, 3)), pt.tensor("y", shape=(6, 2))
+    values = [rng.normal(size=(6, 3)), rng.normal(size=(6, 2))]
+
+    def tester(out, rewrite, inputs=(g, y)):
+        return utt.RewriteTester(
+            list(inputs), [out], include=None, custom_rewrite=rewrite
+        )
+
+    z = pt.zeros((6, 9))
+    padded = z[:, 4:7].inc(g)
+    # a block apart from the one written reads what was written into
+    result = tester(padded[:, :2], local_subtensor_of_block_write)
+    result.assert_graph(z[:, :2])
+    result.assert_eval(*values)
+    # one inside it reads that part of what was written
+    result = tester(padded[:, 5:7], local_subtensor_of_block_write)
+    result.assert_graph(z[:, 5:7] + g[:, 1:3])
+    result.assert_eval(*values)
+    result = tester(z[:, 4:7].set(g)[:, 4:7], local_subtensor_of_block_write)
+    result.assert_graph(g)
+    # one that overlaps it has the overlap written into it
+    result = tester(padded[:, 2:6], local_subtensor_of_block_write)
+    result.assert_graph(z[:, 2:6][:, 2:4].inc(g[:, 0:2]))
+    result.assert_eval(*values)
+    # through a second write
+    result = tester(padded[:, :2].inc(y)[:, 3:], local_subtensor_of_block_write)
+    result.assert_graph(z[:, 3:][:, 1:4].inc(g))
+    result.assert_eval(*values)
+    # not: another axis, a base that isn't an Alloc, a broadcast y
+    x = pt.tensor("x", shape=(6, 9))
+    for out, inputs in [
+        (padded[2:4], (g,)),
+        (x[:, 4:7].inc(g)[:, 5:8], (x, g)),
+        (z[:, 4:7].inc(g[:, :1])[:, 5:8], (g,)),
+    ]:
+        tester(out, local_subtensor_of_block_write, inputs).assert_graph(out)
+
+    # sums over the axes the block spans in full
+    result = tester(padded.sum(axis=0), local_sum_of_block_write, (g,))
+    result.assert_graph(z.sum(axis=0)[4:7].inc(g.sum(axis=0)))
+    result.assert_eval(values[0])
+    t = pt.tensor("t", shape=(2, 3, 5))
+    out = pt.zeros((2, 7, 5))[:, 1:4].set(t).sum(axis=(0, 2))
+    result = tester(out, local_sum_of_block_write, (t,))
+    result.assert_graph(
+        pt.zeros((2, 7, 5)).sum(axis=(0, 2))[1:4].set(t.sum(axis=(0, 2)))
+    )
+    result.assert_eval(rng.normal(size=(2, 3, 5)))
+    # not: over the block's axis, over everything
+    for out in [padded.sum(axis=1), padded.sum()]:
+        tester(out, local_sum_of_block_write, (g,)).assert_graph(out)
+
+
+def test_local_row_scatter_of_block_write():
+    from pytensor.tensor.rewriting.subtensor import local_row_scatter_of_block_write
+
+    rng = np.random.default_rng(0)
+    g = pt.tensor("g", shape=(8, 2))
+    idx = pt.constant(rng.integers(0, 3, 8))
+    value = rng.normal(size=(8, 2))
+
+    def tester(out, inputs=(g,)):
+        return utt.RewriteTester(
+            list(inputs),
+            [out],
+            include=None,
+            custom_rewrite=local_row_scatter_of_block_write,
+        )
+
+    z, zk = pt.zeros((8, 5)), pt.zeros((3, 5))
+    padded = z[:, 1:3].inc(g)
+    result = tester(zk[idx].inc(padded))
+    result.assert_graph(zk[:, 1:3].inc(zk[:, 1:3][idx].inc(g)))
+    result.assert_eval(value)
+    # two index arrays, two blocks
+    h = pt.tensor("h", shape=(8, 1))
+    z3 = pt.zeros((3, 2, 5))
+    jdx = pt.constant(rng.integers(0, 2, 8))
+    out = z3[idx, jdx].inc(padded[:, 4:].inc(h))
+    result = tester(out, inputs=(g, h))
+    result.assert_graph(
+        z3[:, :, 4:5]
+        .inc(z3[:, :, 4:5][idx, jdx].inc(h))[:, :, 1:3]
+        .inc(z3[:, :, 1:3][idx, jdx].inc(g))
+    )
+    result.assert_eval(value, rng.normal(size=(8, 1)))
+    # not: a set, rows that aren't zeros, a block of rows, an index on another axis
+    x = pt.tensor("x", shape=(3, 5))
+    rows = pt.zeros((8, 5))[2:4].inc(pt.tensor("r", shape=(2, 5)))
+    for out in [
+        zk[idx].set(padded),
+        x[idx].inc(padded),
+        zk[idx].inc(rows),
+        pt.zeros((8, 6))[:, idx].inc(padded),
+    ]:
+        from pytensor.graph.traversal import graph_inputs
+
+        inputs = [v for v in graph_inputs([out]) if not isinstance(v, Constant)]
+        tester(out, inputs=inputs).assert_graph(out)
