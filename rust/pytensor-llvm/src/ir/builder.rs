@@ -415,6 +415,7 @@ impl Builder {
     /// `f` on this builder, with its module locked.
     fn with<R>(&self, py: Python<'_>, f: impl FnOnce(&Cx<'_>) -> PyResult<R>) -> PyResult<R> {
         let st = self.m.lock(py)?;
+        st.check_live()?;
         let builders = st.builders.borrow();
         f(&Cx {
             m: &st,
