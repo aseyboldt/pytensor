@@ -55,6 +55,7 @@ impl<T: Copy> Handle<T> {
         if self.module != st.id {
             return err(format!("{what} from a different module"));
         }
+        st.check_live()?;
         Ok(self.raw)
     }
 }
@@ -119,6 +120,36 @@ impl ModuleState {
         Ok(())
     }
 
+    /// The LLVM module is freed once compiled (`release`).
+    pub fn check_live(&self) -> PyResult<()> {
+        if self.module.is_null() {
+            return err(format!("module {} was compiled: its IR is gone", self.name));
+        }
+        Ok(())
+    }
+
+    /// Free the LLVM module and its context: once compiled, only the object code and
+    /// the IR text (`CompiledModule.ir`) are needed.
+    fn release(&mut self) {
+        if self.module.is_null() {
+            return;
+        }
+        // the builders, then the DIBuilder, refer to the module
+        self.builders.get_mut().clear();
+        drop(self.debug.take());
+        self.types.get_mut().clear();
+        self.vector_decls.get_mut().clear();
+        self.functions.get_mut().clear();
+        // SAFETY: we own the module and its context; nothing refers to them anymore
+        // (handles reach LLVM only through `check_live`).
+        unsafe {
+            c::LLVMDisposeModule(self.module);
+            c::LLVMContextDispose(self.ctx);
+        }
+        self.module = std::ptr::null_mut();
+        self.ctx = std::ptr::null_mut();
+    }
+
     /// A handle of this module.
     pub fn handle<T>(&self, raw: T) -> Handle<T> {
         Handle {
@@ -130,15 +161,7 @@ impl ModuleState {
 
 impl Drop for ModuleState {
     fn drop(&mut self) {
-        // the builders, then the DIBuilder, refer to the module
-        self.builders.get_mut().clear();
-        drop(self.debug.take());
-        // SAFETY: we own the module and its context; nothing refers to them anymore
-        // (the Python objects hold an `Arc` of `Shared`, which owns this).
-        unsafe {
-            c::LLVMDisposeModule(self.module);
-            c::LLVMContextDispose(self.ctx);
-        }
+        self.release();
     }
 }
 
@@ -452,12 +475,16 @@ impl Module {
 
     /// The module as LLVM IR text.
     fn ir(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(print_module(self.m.lock(py)?.module))
+        let st = self.m.lock(py)?;
+        st.check_live()?;
+        Ok(print_module(st.module))
     }
 
     /// Check the module; raises with LLVM's message if it is invalid.
     fn verify(&self, py: Python<'_>) -> PyResult<()> {
-        verify(&*self.m.lock(py)?)
+        let st = self.m.lock(py)?;
+        st.check_live()?;
+        verify(&st)
     }
 
     /// Verify, optimize, generate machine code and link it into the JIT. Afterwards the
@@ -547,13 +574,18 @@ pub fn compile_modules(
             .map(|m| {
                 let t = std::time::Instant::now();
                 let r = match m.state.lock() {
-                    Ok(st) => codegen(st.module, opt_level),
+                    Ok(mut st) => {
+                        let r = codegen(st.module, opt_level);
+                        st.release();
+                        r
+                    }
                     Err(_) => Err("an earlier panic left the module broken".to_string()),
                 };
                 r.map(|obj| (obj, t.elapsed().as_secs_f64()))
             })
             .collect()
     });
+    trim_heap();
     let mut j = crate::jit::jit().lock().unwrap_or_else(|e| e.into_inner());
     let mut compile_s = Vec::with_capacity(prepared.len());
     for (p, r) in prepared.iter().zip(results) {
@@ -578,6 +610,16 @@ pub fn compile_modules(
         });
     }
     Ok(out)
+}
+
+/// Give the freed modules' memory back to the system: glibc keeps it otherwise (on
+/// a large model, a third of the process).
+fn trim_heap() {
+    // SAFETY: malloc_trim only returns free heap pages.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Compile several modules in parallel (see `Module.compile`).
